@@ -391,6 +391,27 @@ void applyRgbaTexture(brls::Image* img, const std::vector<uint8_t>& rgba, int w,
     }
 }
 
+/// 账号头像（userInfo.headImg）：下载后解码成不超过 128×128 的 RGBA，供顶栏胶囊与
+/// 账号弹窗共用。头像很小（实测 132×133 的 JPEG 约 8 KB），跟着账号信息请求一起拉即可。
+bool fetchAvatarRgba(const std::string& url,
+                     const std::atomic<bool>* cancel,
+                     std::vector<uint8_t>& outRgba,
+                     int& outW,
+                     int& outH) {
+    if (url.empty()) {
+        return false;
+    }
+    std::vector<uint8_t> bytes;
+    std::string err;
+    if (!api::Client::downloadBinary(url, bytes, &err, 4 * 1024 * 1024, cancel)) {
+        return false;
+    }
+    if (bytes.size() <= 64) {
+        return false;
+    }
+    return decodeDownscaleToRgba(bytes.data(), bytes.size(), 128, 128, outRgba, outW, outH);
+}
+
 /// 封面纹理的解码上限：按控件在屏上的**实际像素**算，而不是写死 320x180。
 ///
 /// 卡片里的封面控件是 290x152（逻辑像素），Borealis 在底座 1080p 下用
@@ -889,6 +910,18 @@ brls::View* LevelUpLobbyActivity::createContentView() {
         return true;
     });
     m_accountBox->addGestureRecognizer(new brls::TapGestureRecognizer(m_accountBox));
+
+    // 真实头像（登录后从 userInfo.headImg 拉取），未登录 / 未加载 / 加载失败时退回小人图标
+    m_accountAvatar = new brls::Image();
+    m_accountAvatar->setDimensions(26.0f, 26.0f);
+    m_accountAvatar->setScalingType(brls::ImageScalingType::FILL);
+    m_accountAvatar->setCornerRadius(13.0f);
+    m_accountAvatar->setMarginRight(7.0f);
+    m_accountAvatar->setVisibility(brls::Visibility::GONE);
+    m_accountBox->addView(m_accountAvatar);
+    if (m_avatarReady && !m_avatarRgba.empty() && m_avatarTexW > 0 && m_avatarTexH > 0) {
+        applyRgbaTexture(m_accountAvatar, m_avatarRgba, m_avatarTexW, m_avatarTexH);
+    }
 
     m_accountIcon = new VectorIconView(VectorIconKind::Key, 18.0f, pal.accountGuestIcon);
     m_accountIcon->setMarginRight(7.0f);
@@ -1496,6 +1529,11 @@ void LevelUpLobbyActivity::applyResponsiveLayout() {
             0.0f, ultraCompact ? 10.0f : (compact ? 12.0f : 16.0f), 0.0f,
             ultraCompact ? 10.0f : (compact ? 12.0f : 16.0f));
     }
+    if (m_accountAvatar) {
+        const float avatarSz = compact ? 22.0f : 26.0f;
+        m_accountAvatar->setDimensions(avatarSz, avatarSz);
+        m_accountAvatar->setCornerRadius(avatarSz * 0.5f);
+    }
     if (m_accountLabel) {
         m_accountLabel->setMaxWidth(
             ultraCompact ? 104.0f
@@ -1844,6 +1882,15 @@ void LevelUpLobbyActivity::updateHeaderUi() {
     }
 
     if (m_accountLabel) {
+        const bool showAvatar = !m_cfg.cred.sessionKey.empty() && m_avatarReady;
+        if (m_accountAvatar) {
+            m_accountAvatar->setVisibility(showAvatar ? brls::Visibility::VISIBLE
+                                                      : brls::Visibility::GONE);
+        }
+        if (m_accountIcon) {
+            m_accountIcon->setVisibility(showAvatar ? brls::Visibility::GONE
+                                                    : brls::Visibility::VISIBLE);
+        }
         if (m_cfg.cred.sessionKey.empty()) {
             if (m_accountIcon) {
                 m_accountIcon->setKind(VectorIconKind::Key);
@@ -3218,7 +3265,25 @@ void LevelUpLobbyActivity::openQrLoginModal() {
                     cred.mobile = info.mobile;
                 }
 
-                brls::sync([this, alive, modalOpen, cred, info, gotUser]() {
+                // 登录成功立刻拉一次头像，顶栏不用等下一轮刷新
+                std::vector<uint8_t> avatarRgba;
+                int avatarW = 0;
+                int avatarH = 0;
+                bool gotAvatar = false;
+                if (gotUser && info.userId > 0 && !info.headImg.empty() && !m_lobbyCancel.load()) {
+                    gotAvatar = fetchAvatarRgba(info.headImg, &m_lobbyCancel, avatarRgba, avatarW, avatarH);
+                }
+
+                brls::sync([this,
+                            alive,
+                            modalOpen,
+                            cred,
+                            info,
+                            gotUser,
+                            gotAvatar,
+                            avatarRgba = std::move(avatarRgba),
+                            avatarW,
+                            avatarH]() {
                     if (!alive->load()) return;
                     if (modalOpen->exchange(false)) {
                         brls::Application::popActivity(brls::TransitionAnimation::NONE);
@@ -3227,6 +3292,13 @@ void LevelUpLobbyActivity::openQrLoginModal() {
                     if (gotUser && info.userId > 0) {
                         m_userInfo = info;
                         m_hasUserInfo = true;
+                        if (info.headImg != m_avatarUrlLoaded) {
+                            resetAvatarState();
+                        }
+                        applyAvatarResult(
+                            gotAvatar, info.headImg, std::move(avatarRgba), avatarW, avatarH);
+                    } else {
+                        resetAvatarState();
                     }
                     m_store.saveConfig(m_cfg);
                     m_recent = m_store.loadRecent(m_cfg.cred.userId);
@@ -3294,9 +3366,19 @@ void LevelUpLobbyActivity::openAccountModal() {
     headerRow->setAlignItems(brls::AlignItems::CENTER);
     headerRow->setMarginBottom(12.0f);
 
-    auto* avatarIcon = new VectorIconView(VectorIconKind::User, 24.0f, pal.accountAuthedIcon);
-    avatarIcon->setMarginRight(10.0f);
-    headerRow->addView(avatarIcon);
+    if (m_avatarReady && !m_avatarRgba.empty() && m_avatarTexW > 0 && m_avatarTexH > 0) {
+        auto* avatarImg = new brls::Image();
+        avatarImg->setDimensions(34.0f, 34.0f);
+        avatarImg->setScalingType(brls::ImageScalingType::FILL);
+        avatarImg->setCornerRadius(17.0f);
+        avatarImg->setMarginRight(10.0f);
+        applyRgbaTexture(avatarImg, m_avatarRgba, m_avatarTexW, m_avatarTexH);
+        headerRow->addView(avatarImg);
+    } else {
+        auto* avatarIcon = new VectorIconView(VectorIconKind::User, 24.0f, pal.accountAuthedIcon);
+        avatarIcon->setMarginRight(10.0f);
+        headerRow->addView(avatarIcon);
+    }
 
     auto* title = new brls::Label();
     title->setText("LevelUp 账号管理");
@@ -3428,6 +3510,7 @@ void LevelUpLobbyActivity::openAccountModal() {
             m_userInfo = {};
             m_hasPowerProducts = false;
             m_powerProducts = {};
+            resetAvatarState();
             m_detailCache.clear();
             m_store.saveConfig(m_cfg);
             m_recent = m_store.loadRecent(0);
@@ -4858,9 +4941,10 @@ void LevelUpLobbyActivity::refreshUserInfoAsync() {
     const std::string deviceId = m_cfg.deviceId;
     const api::Credentials cred = m_cfg.cred;
     const bool needPowerProducts = !m_hasPowerProducts;
+    const std::string avatarUrlLoaded = m_avatarUrlLoaded;
     std::shared_ptr<std::atomic<bool>> alive = m_alive;
 
-    m_userInfoThread = std::thread([this, alive, deviceId, cred, needPowerProducts]() {
+    m_userInfoThread = std::thread([this, alive, deviceId, cred, needPowerProducts, avatarUrlLoaded]() {
         api::Client client(deviceId, cred);
         api::UserInfo info;
         std::string userErr;
@@ -4873,7 +4957,26 @@ void LevelUpLobbyActivity::refreshUserInfoAsync() {
             gotPowerProd = client.getPowerProducts(powerProd, &ppErr, &m_lobbyCancel, 8L);
         }
 
-        brls::sync([this, alive, gotUser, info, gotPowerProd, powerProd]() {
+        // 头像只在 URL 变化时下载：头像很小（约 8 KB），失败下次刷新再试
+        std::vector<uint8_t> avatarRgba;
+        int avatarW = 0;
+        int avatarH = 0;
+        bool gotAvatar = false;
+        if (gotUser && info.userId > 0 && !info.headImg.empty() &&
+            info.headImg != avatarUrlLoaded && !m_lobbyCancel.load()) {
+            gotAvatar = fetchAvatarRgba(info.headImg, &m_lobbyCancel, avatarRgba, avatarW, avatarH);
+        }
+
+        brls::sync([this,
+                    alive,
+                    gotUser,
+                    info,
+                    gotPowerProd,
+                    powerProd,
+                    gotAvatar,
+                    avatarRgba = std::move(avatarRgba),
+                    avatarW,
+                    avatarH]() {
             m_userInfoBusy.store(false);
             if (!alive->load()) {
                 return;
@@ -4904,10 +5007,54 @@ void LevelUpLobbyActivity::refreshUserInfoAsync() {
                 m_detailCache.clear();
                 m_recent = m_store.loadRecent(m_cfg.cred.userId);
                 m_favorites = m_store.loadFavorites(m_cfg.cred.userId);
+                // 换号后旧头像不能再留在界面上
+                if (info.headImg != m_avatarUrlLoaded) {
+                    resetAvatarState();
+                }
             }
+            applyAvatarResult(
+                gotAvatar, info.headImg, std::move(avatarRgba), avatarW, avatarH);
             updateHeaderUi();
         });
     });
+}
+
+void LevelUpLobbyActivity::applyAvatarResult(bool gotAvatar,
+                                             const std::string& headImgUrl,
+                                             std::vector<uint8_t> rgba,
+                                             int w,
+                                             int h) {
+    if (headImgUrl.empty()) {
+        // 账号没有头像地址：清掉旧头像，界面退回小人图标
+        resetAvatarState();
+        return;
+    }
+    if (!gotAvatar || rgba.empty() || w <= 0 || h <= 0) {
+        return;
+    }
+    if (headImgUrl == m_avatarUrlLoaded && m_avatarReady) {
+        return;
+    }
+    m_avatarRgba = std::move(rgba);
+    m_avatarTexW = w;
+    m_avatarTexH = h;
+    m_avatarUrlLoaded = headImgUrl;
+    m_avatarReady = true;
+    if (m_accountAvatar) {
+        applyRgbaTexture(m_accountAvatar, m_avatarRgba, m_avatarTexW, m_avatarTexH);
+    }
+    logInfo("[Lobby] account avatar ready " + std::to_string(w) + "x" + std::to_string(h));
+}
+
+void LevelUpLobbyActivity::resetAvatarState() {
+    m_avatarReady = false;
+    m_avatarUrlLoaded.clear();
+    m_avatarRgba.clear();
+    m_avatarTexW = 0;
+    m_avatarTexH = 0;
+    if (m_accountAvatar) {
+        m_accountAvatar->clear();
+    }
 }
 
 void LevelUpLobbyActivity::refreshOnlineDataAsync(bool notifyResult) {
@@ -4930,9 +5077,10 @@ void LevelUpLobbyActivity::refreshOnlineDataAsync(bool notifyResult) {
     const std::string deviceId = m_cfg.deviceId;
     const api::Credentials cred = m_cfg.cred;
     const GamesLibrary baseLib = m_library;
+    const std::string avatarUrlLoaded = m_avatarUrlLoaded;
     std::shared_ptr<std::atomic<bool>> alive = m_alive;
 
-    m_netThread = std::thread([this, alive, deviceId, cred, baseLib, notifyResult]() {
+    m_netThread = std::thread([this, alive, deviceId, cred, baseLib, notifyResult, avatarUrlLoaded]() {
         api::Client client(deviceId, cred);
 
         api::UserInfo info;
@@ -5007,6 +5155,16 @@ void LevelUpLobbyActivity::refreshOnlineDataAsync(bool notifyResult) {
             merged = Store::mergeOnlineGames(baseLib, allOnline);
         }
 
+        // 头像：只在 URL 变化时下载；网络失败保留旧头像，下次刷新自动重试
+        std::vector<uint8_t> avatarRgba;
+        int avatarW = 0;
+        int avatarH = 0;
+        bool gotAvatar = false;
+        if (gotUser && info.userId > 0 && !info.headImg.empty() &&
+            info.headImg != avatarUrlLoaded && !m_lobbyCancel.load()) {
+            gotAvatar = fetchAvatarRgba(info.headImg, &m_lobbyCancel, avatarRgba, avatarW, avatarH);
+        }
+
         brls::sync([this,
                     alive,
                     gotUser,
@@ -5021,7 +5179,11 @@ void LevelUpLobbyActivity::refreshOnlineDataAsync(bool notifyResult) {
                     gotGames,
                     onlineCount = allOnline.size(),
                     merged = std::move(merged),
-                    notifyResult]() {
+                    notifyResult,
+                    gotAvatar,
+                    avatarRgba = std::move(avatarRgba),
+                    avatarW,
+                    avatarH]() {
             m_netBusy.store(false);
             if (!alive->load()) {
                 return;
@@ -5051,7 +5213,12 @@ void LevelUpLobbyActivity::refreshOnlineDataAsync(bool notifyResult) {
                     m_detailCache.clear();
                     m_recent = m_store.loadRecent(m_cfg.cred.userId);
                     m_favorites = m_store.loadFavorites(m_cfg.cred.userId);
+                    if (info.headImg != m_avatarUrlLoaded) {
+                        resetAvatarState();
+                    }
                 }
+                applyAvatarResult(
+                    gotAvatar, info.headImg, std::move(avatarRgba), avatarW, avatarH);
             }
 
             bool listChanged = false;

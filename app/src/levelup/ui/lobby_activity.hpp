@@ -88,6 +88,12 @@ class LevelUpLobbyActivity : public brls::Activity {
     void openGizletUpdateModal(const updater::UpdateManifest& manifest);
     void refreshOnlineDataAsync(bool notifyResult);
     void refreshUserInfoAsync();
+    void applyAvatarResult(bool gotAvatar,
+                           const std::string& headImgUrl,
+                           std::vector<uint8_t> rgba,
+                           int w,
+                           int h);
+    void resetAvatarState();
     void syncFavoriteRemoteAsync(const std::string& gameId, bool collect);
 
     std::shared_ptr<std::atomic<bool>> m_alive = std::make_shared<std::atomic<bool>>(true);
@@ -99,6 +105,12 @@ class LevelUpLobbyActivity : public brls::Activity {
     std::vector<std::string> m_favorites;
     api::UserInfo m_userInfo;
     bool m_hasUserInfo = false;
+    // 服务端 userInfo.headImg 下载解码后的头像纹理（顶栏胶囊 / 账号弹窗共用）
+    bool m_avatarReady = false;
+    std::string m_avatarUrlLoaded;      // 已成功应用到头像的 URL
+    std::vector<uint8_t> m_avatarRgba;
+    int m_avatarTexW = 0;
+    int m_avatarTexH = 0;
     api::PowerProductsInfo m_powerProducts;
     bool m_hasPowerProducts = false;
     std::unordered_map<std::string, api::GameDetailInfo> m_detailCache;
@@ -134,6 +146,7 @@ class LevelUpLobbyActivity : public brls::Activity {
     brls::Label* m_searchChip = nullptr;
     StyledSurfaceBox* m_accountBox = nullptr;
     VectorIconView* m_accountIcon = nullptr;
+    brls::Image* m_accountAvatar = nullptr;
     brls::Label* m_accountLabel = nullptr;
     StyledSurfaceBox* m_menuBox = nullptr;
     VectorIconView* m_menuIcon = nullptr;
